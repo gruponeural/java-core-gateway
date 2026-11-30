@@ -114,10 +114,7 @@ public class GatewayProxyService {
     long inicioNanos = System.nanoTime();
     RegisteredRoute route = (RegisteredRoute) requestContext.getProperty(GatewayRouteRegistry.MATCHED_ROUTE_PROPERTY);
     if (route == null) {
-      String fullPath = servico + "/" + (pathSuffix == null ? "" : pathSuffix);
-      route = routeRegistry.matchFullPath(method, fullPath).orElse(null);
-    }
-    if (route == null) {
+      // Só a rota que passou pelos filtros (assinatura e JWT) vale; casar de novo aqui pularia os dois.
       return Response.status(Response.Status.NOT_FOUND).build();
     }
 
