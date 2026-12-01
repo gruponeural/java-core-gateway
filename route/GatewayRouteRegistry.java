@@ -18,6 +18,8 @@ public class GatewayRouteRegistry {
 
   public static final String MATCHED_ROUTE_PROPERTY = "gateway.matched-route";
 
+  private static final int TAMANHO_MAXIMO_ID = 128;
+
   @ConfigProperty(name = "gateway.bff.url")
   String gatewayBffUrl;
 
@@ -36,7 +38,11 @@ public class GatewayRouteRegistry {
   }
 
   public void register(String servico, String urlDestino, RoutePath path, boolean resolveBffUrlAtRuntime) {
-    routes.add(new RegisteredRoute(servico.toLowerCase(), urlDestino, path, resolveBffUrlAtRuntime));
+    if (path.isMatchOnUriPrefix()
+        && (path.getOrigem() == null || path.getOrigem().replace("/", "").isBlank())) {
+      throw new IllegalArgumentException("rota por prefixo sem origem no serviço " + servico);
+    }
+    routes.add(new RegisteredRoute(servico.toLowerCase(), urlDestino, path, resolveBffUrlAtRuntime, null));
   }
 
   public String resolveBffUrl() {
@@ -121,8 +127,27 @@ public class GatewayRouteRegistry {
         .filter(route -> route.servico().equals(normalizedServico))
         .filter(route -> route.path().getMetodo().equalsIgnoreCase(normalizedMethod))
         .filter(route -> route.path().isMatchOnUriPrefix())
-        .filter(route -> matchesPrefix(route.path().getOrigem(), normalizedPath))
+        .flatMap(route -> casarPrefixo(route, normalizedPath).stream())
         .findFirst();
+  }
+
+  /**
+   * Depois do prefixo, só um id: um segmento, no alfabeto de {@link ImagemPathSeguro#segmentoValido}, de 1 a
+   * 128 caracteres. A rota de imagem tem a validação dela no proxy.
+   */
+  private static Optional<RegisteredRoute> casarPrefixo(RegisteredRoute route, String pathSuffix) {
+    String origem = route.path().getOrigem();
+    if (ImagemPathSeguro.ehRotaImagemObter(route)) {
+      return matchesPrefix(origem, pathSuffix) ? Optional.of(route) : Optional.empty();
+    }
+    if (!pathSuffix.startsWith(origem + "/")) {
+      return Optional.empty();
+    }
+    String segmento = pathSuffix.substring(origem.length() + 1);
+    if (segmento.length() > TAMANHO_MAXIMO_ID || !ImagemPathSeguro.segmentoValido(segmento)) {
+      return Optional.empty();
+    }
+    return Optional.of(route.comSegmento(segmento));
   }
 
   private static boolean matchesPrefix(String origem, String pathSuffix) {

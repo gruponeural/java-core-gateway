@@ -3,11 +3,16 @@ package br.com.gruponeural.core.gateway.filter;
 import java.io.IOException;
 import java.util.UUID;
 
+import org.eclipse.microprofile.config.ConfigProvider;
 import org.jboss.logging.Logger;
 import org.jboss.logging.MDC;
+import org.jboss.resteasy.reactive.server.core.ResteasyReactiveRequestContext;
+import org.jboss.resteasy.reactive.server.spi.ResteasyReactiveContainerRequestContext;
 
 import br.com.gruponeural.core.gateway.route.GatewayRouteRegistry;
+import br.com.gruponeural.core.gateway.route.ImagemPathSeguro;
 import br.com.gruponeural.core.gateway.route.RegisteredRoute;
+import io.vertx.core.http.HttpServerRequest;
 import jakarta.annotation.Priority;
 import jakarta.ws.rs.Priorities;
 import jakarta.ws.rs.container.ContainerRequestContext;
@@ -66,6 +71,13 @@ public class CorrelationIdFilter implements ContainerRequestFilter, ContainerRes
   }
 
   static RegisteredRoute matchRoute(GatewayRouteRegistry registry, ContainerRequestContext requestContext) {
+    return matchRoute(registry, requestContext, requisicaoHttp(requestContext));
+  }
+
+  static RegisteredRoute matchRoute(
+      GatewayRouteRegistry registry,
+      ContainerRequestContext requestContext,
+      HttpServerRequest requisicao) {
     UriInfo uriInfo = requestContext.getUriInfo();
     String path = uriInfo.getPath();
     if (path == null || path.isBlank()) {
@@ -73,7 +85,29 @@ public class CorrelationIdFilter implements ContainerRequestFilter, ContainerRes
     }
 
     String normalized = path.startsWith("/") ? path.substring(1) : path;
-    return registry.matchFullPath(requestContext.getMethod(), normalized).orElse(null);
+    RegisteredRoute route = registry.matchFullPath(requestContext.getMethod(), normalized).orElse(null);
+    if (route != null
+        && route.path().isMatchOnUriPrefix()
+        && !ImagemPathSeguro.ehRotaImagemObter(route)
+        && !recebidoIgual(requisicao, normalized)) {
+      return null;
+    }
+    return route;
+  }
+
+  /** Na rota por prefixo, o caminho recebido tem de ser o que os filtros leem, caractere a caractere. */
+  private static boolean recebidoIgual(HttpServerRequest requisicao, String caminho) {
+    String recebido = requisicao == null ? null : requisicao.path();
+    String raiz = ConfigProvider.getConfig().getOptionalValue("quarkus.http.root-path", String.class).orElse("/");
+    return (raiz.replaceAll("/+$", "") + "/" + caminho).equals(recebido);
+  }
+
+  private static HttpServerRequest requisicaoHttp(ContainerRequestContext requestContext) {
+    if (requestContext instanceof ResteasyReactiveContainerRequestContext contexto
+        && contexto.getServerRequestContext() instanceof ResteasyReactiveRequestContext interno) {
+      return interno.serverRequest().unwrap(HttpServerRequest.class);
+    }
+    return null;
   }
 
 }

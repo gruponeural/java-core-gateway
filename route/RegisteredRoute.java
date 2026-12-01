@@ -1,39 +1,33 @@
 package br.com.gruponeural.core.gateway.route;
 
+import java.util.Optional;
+
 /**
- * Rota registrada com serviço, destino base e definição do path.
+ * Rota registrada com serviço, destino base e definição do path. {@code segmento} é o id validado no
+ * casamento da rota por prefixo ({@link GatewayRouteRegistry}); {@code null} nas demais.
  */
 public record RegisteredRoute(
     String servico,
     String urlDestino,
     RoutePath path,
-    boolean resolveBffUrlAtRuntime
+    boolean resolveBffUrlAtRuntime,
+    String segmento
 ) {
 
   public RegisteredRoute(String servico, String urlDestino, RoutePath path) {
-    this(servico, urlDestino, path, false);
+    this(servico, urlDestino, path, false, null);
   }
 
-  public String resolveDestino(String pathSuffix) {
-    String destino = path.getDestino();
-    if (!path.isMatchOnUriPrefix()) {
-      return destino;
-    }
+  RegisteredRoute comSegmento(String segmentoValidado) {
+    return new RegisteredRoute(servico, urlDestino, path, resolveBffUrlAtRuntime, segmentoValidado);
+  }
 
-    String origem = path.getOrigem();
-    if (pathSuffix.equals(origem)) {
-      return destino;
+  /** Destino da rota por prefixo, com o id validado no casamento; vazio se não houver id. */
+  public Optional<String> resolveDestino() {
+    if (segmento == null) {
+      return Optional.empty();
     }
-
-    String prefix = origem + "/";
-    if (pathSuffix.startsWith(prefix)) {
-      String tail = pathSuffix.substring(prefix.length());
-      if (!tail.isEmpty()) {
-        return destino.replaceAll("/$", "") + "/" + tail;
-      }
-    }
-
-    return destino;
+    return Optional.of(path.getDestino().replaceAll("/+$", "") + "/" + segmento);
   }
 
   public String resolveBaseUrl(GatewayRouteRegistry registry) {

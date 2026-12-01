@@ -103,6 +103,10 @@ public class GatewayProxyService {
     return ImagemPathSeguro.decodificarUmaVez(path).orElse(null);
   }
 
+  private static String juntar(String base, String destino) {
+    return base.replaceAll("/$", "") + "/" + destino.replaceAll("^/", "");
+  }
+
   private Response proxy(
       String method,
       String servico,
@@ -141,6 +145,14 @@ public class GatewayProxyService {
         return Response.status(Response.Status.NOT_FOUND).build();
       }
       targetUrl = destinoSeguro.toString();
+    } else if (route.path().isMatchOnUriPrefix()) {
+      // Só o id validado no casamento entra no destino; o sufixo recebido não é lido de novo.
+      targetUrl = route.resolveDestino().map(destino -> juntar(base, destino)).orElse(null);
+      String prefixoDestino = URI.create(juntar(base, route.path().getDestino())).normalize().toString()
+          .replaceAll("/+$", "") + "/";
+      if (targetUrl == null || !URI.create(targetUrl).normalize().toString().startsWith(prefixoDestino)) {
+        return Response.status(Response.Status.NOT_FOUND).build();
+      }
     } else {
       if (pathCodificado) {
         // Demais rotas: decodifica uma vez; % malformado ou UTF-8 inválido vira 400.
@@ -148,10 +160,8 @@ public class GatewayProxyService {
         if (decodificado == null) {
           return Response.status(Response.Status.BAD_REQUEST).build();
         }
-        pathForDestino = decodificado;
       }
-      String subPath = route.resolveDestino(pathForDestino);
-      targetUrl = base.replaceAll("/$", "") + "/" + subPath.replaceAll("^/", "");
+      targetUrl = juntar(base, route.path().getDestino());
     }
 
     String query = uriInfo.getRequestUri().getRawQuery();
