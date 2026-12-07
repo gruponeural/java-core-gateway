@@ -8,6 +8,8 @@ import org.eclipse.microprofile.config.Config;
 import org.eclipse.microprofile.config.ConfigProvider;
 import org.jboss.logging.Logger;
 
+import br.com.gruponeural.core.gateway.route.GatewayRouteRegistry;
+import br.com.gruponeural.core.gateway.route.RegisteredRoute;
 import jakarta.annotation.Priority;
 import jakarta.ws.rs.Priorities;
 import jakarta.ws.rs.container.ContainerRequestContext;
@@ -40,10 +42,11 @@ public class RateLimitFavoritoUsuarioFilter implements ContainerRequestFilter {
 
   @Override
   public void filter(ContainerRequestContext requestContext) throws IOException {
-    if (!"POST".equalsIgnoreCase(requestContext.getMethod())) {
+    RegisteredRoute rota = (RegisteredRoute) requestContext.getProperty(GatewayRouteRegistry.MATCHED_ROUTE_PROPERTY);
+    if (rota == null || !"POST".equalsIgnoreCase(rota.path().getMetodo())) {
       return;
     }
-    String path = normalizar(requestContext.getUriInfo().getPath());
+    String path = RateLimitFilter.caminho(rota);
     if (!PATH_SALVAR.equals(path) && !PATH_OBTER.equals(path)) {
       return;
     }
@@ -83,19 +86,5 @@ public class RateLimitFavoritoUsuarioFilter implements ContainerRequestFilter {
       }
     }
     return e;
-  }
-
-  private static String normalizar(String path) {
-    if (path == null) {
-      return null;
-    }
-    String p = path;
-    while (p.startsWith("/")) {
-      p = p.substring(1);
-    }
-    while (p.endsWith("/")) {
-      p = p.substring(0, p.length() - 1);
-    }
-    return p;
   }
 }
