@@ -93,8 +93,8 @@ public class RateLimitFilter implements ContainerRequestFilter {
       // Cadastro de bairro: 20/min por IP aqui; 5/min por usuário validado no filtro pós-auth.
       new Regra("bairro-criar", Set.of("localizacao/bairro/criar"), 5, TipoChave.IP, null, 0),
       // Favoritos: 120/min por IP aqui; por usuário validado em RateLimitFavoritoUsuarioFilter.
-      new Regra("favorito-ip", Set.of("produto/favorito/obter", "produto/favorito/salvar"), 120, TipoChave.IP,
-          null, 0),
+      new Regra("favorito-ip", Set.of("empresa/favorito/obter", "empresa/favorito/salvar", "empresa/favorito/listar"),
+          120, TipoChave.IP, null, 0),
       // Consulta de empresa por CNPJ da integração (rota pública, só com assinatura): por IP, para frear
       // enumeração de CNPJ. 600/min folga o worker de integração (uma consulta por item pendente) e é
       // ajustável por gateway.rate-limit.empresa-integracao-cnpj.limite.
