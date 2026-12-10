@@ -17,10 +17,10 @@ import jakarta.ws.rs.container.ContainerRequestFilter;
 import jakarta.ws.rs.ext.Provider;
 
 /**
- * Rate limit por usuário de {@code produto/favorito/obter} e {@code produto/favorito/salvar}, depois da
- * autenticação. Usa o upn já validado por {@link GatewayJwtAuthFilter}, em hash, com contador por rota.
- * Properties: {@code gateway.rate-limit.favorito-salvar.limite} (default 30) e
- * {@code gateway.rate-limit.favorito-obter.limite} (default 60).
+ * Rate limit por usuário das empresas favoritas ({@code empresa/favorito/salvar}, {@code empresa/favorito/obter} e
+ * {@code empresa/favorito/listar}), depois da autenticação. Usa o upn já validado por {@link GatewayJwtAuthFilter},
+ * em hash, com contador por rota. Properties: {@code gateway.rate-limit.favorito-salvar.limite} (default 30, salvar)
+ * e {@code gateway.rate-limit.favorito-obter.limite} (default 60, obter e listar).
  */
 @Provider
 @Priority(Priorities.AUTHENTICATION + 20)
@@ -28,8 +28,9 @@ public class RateLimitFavoritoUsuarioFilter implements ContainerRequestFilter {
 
   private static final Logger LOG = Logger.getLogger(RateLimitFavoritoUsuarioFilter.class);
 
-  static final String PATH_SALVAR = "produto/favorito/salvar";
-  static final String PATH_OBTER = "produto/favorito/obter";
+  static final String PATH_SALVAR = "empresa/favorito/salvar";
+  static final String PATH_OBTER = "empresa/favorito/obter";
+  static final String PATH_LISTAR = "empresa/favorito/listar";
   static final int LIMITE_SALVAR_PADRAO = 30;
   static final int LIMITE_OBTER_PADRAO = 60;
   static final String PROP_SALVAR = "gateway.rate-limit.favorito-salvar.limite";
@@ -47,7 +48,12 @@ public class RateLimitFavoritoUsuarioFilter implements ContainerRequestFilter {
       return;
     }
     String path = RateLimitFilter.caminho(rota);
-    if (!PATH_SALVAR.equals(path) && !PATH_OBTER.equals(path)) {
+    if (path == null) {
+      return;
+    }
+    Estado e = estado();
+    Integer limite = e.limites().get(path);
+    if (limite == null) {
       return;
     }
     var chave = RateLimitBairroUsuarioFilter.chaveUsuarioValidado(
@@ -55,8 +61,7 @@ public class RateLimitFavoritoUsuarioFilter implements ContainerRequestFilter {
     if (chave.isEmpty()) {
       return;
     }
-    Estado e = estado();
-    if (!e.contador().permitir(path + "|" + chave.get(), e.limites().get(path))) {
+    if (!e.contador().permitir(path + "|" + chave.get(), limite)) {
       LOG.warnf("Rate limit favorito (usuario) excedido em %s", path);
       String correlationId = org.slf4j.MDC.get("correlationId");
       requestContext.abortWith(RateLimitFilter.resposta429(correlationId, e.janelaSegundos()));
@@ -65,7 +70,12 @@ public class RateLimitFavoritoUsuarioFilter implements ContainerRequestFilter {
 
   /** Só para testes unitários: injeta contador e limites sem Config. */
   void usarContadorParaTeste(RateLimitContador contador, int limiteSalvar, int limiteObter, long janelaSegundos) {
-    this.estado = new Estado(contador, Map.of(PATH_SALVAR, limiteSalvar, PATH_OBTER, limiteObter), janelaSegundos);
+    this.estado = new Estado(contador, limites(limiteSalvar, limiteObter), janelaSegundos);
+  }
+
+  /** Salvar tem o limite próprio; obter e listar usam o de leitura (favorito-obter). */
+  private static Map<String, Integer> limites(int salvar, int obter) {
+    return Map.of(PATH_SALVAR, salvar, PATH_OBTER, obter, PATH_LISTAR, obter);
   }
 
   private Estado estado() {
@@ -80,7 +90,7 @@ public class RateLimitFavoritoUsuarioFilter implements ContainerRequestFilter {
           int salvar = config.getOptionalValue(PROP_SALVAR, Integer.class).orElse(LIMITE_SALVAR_PADRAO);
           int obter = config.getOptionalValue(PROP_OBTER, Integer.class).orElse(LIMITE_OBTER_PADRAO);
           e = new Estado(new RateLimitContador(max, Duration.ofSeconds(janela)),
-              Map.of(PATH_SALVAR, salvar, PATH_OBTER, obter), janela);
+              limites(salvar, obter), janela);
           estado = e;
         }
       }

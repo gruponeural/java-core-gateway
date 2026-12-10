@@ -114,14 +114,18 @@ public class RateLimitFilter implements ContainerRequestFilter {
       // Cadastro de bairro: 20/min por IP aqui; 5/min por usuário validado no filtro pós-auth.
       new Regra("bairro-criar", Set.of("localizacao/bairro/criar"), 5, TipoChave.IP),
       // Favoritos: 120/min por IP aqui; por usuário validado em RateLimitFavoritoUsuarioFilter.
-      new Regra("favorito-ip", Set.of("produto/favorito/obter", "produto/favorito/salvar"), 120, TipoChave.IP),
+      new Regra("favorito-ip", Set.of("empresa/favorito/obter", "empresa/favorito/salvar", "empresa/favorito/listar"),
+          120, TipoChave.IP),
       // Consulta de empresa por CNPJ da integração (rota pública, só com assinatura): por IP, para frear
       // enumeração de CNPJ. 600/min folga o worker de integração (uma consulta por item pendente) e é
       // ajustável por gateway.rate-limit.empresa-integracao-cnpj.limite.
+      // Lista pública do banner (faixa de desconto, GET): por IP, mesmo valor da busca (ranking-listar).
+      new Regra("faixa-desconto-listar", Set.of("faixa-desconto/produto/listar"), 120, TipoChave.IP),
       new Regra("empresa-integracao-cnpj", Set.of("empresa/integracao/obter-por-cnpj"), 600, TipoChave.IP));
 
   /** Rotas limitadas só em GET (as demais valem só para POST). */
-  static final Set<String> ROTAS_GET = Set.of("inicio/obter", "empresa/integracao/obter-por-cnpj");
+  static final Set<String> ROTAS_GET = Set.of("inicio/obter", "empresa/integracao/obter-por-cnpj",
+      "faixa-desconto/produto/listar");
 
   /** Limite por IP do renovar, além do limite por idSessao. */
   static final int LIMITE_IP_RENOVAR_PADRAO = 30;
