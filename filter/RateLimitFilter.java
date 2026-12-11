@@ -1,30 +1,24 @@
 package br.com.gruponeural.core.gateway.filter;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Locale;
 import java.util.Set;
-import java.util.UUID;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.benmanes.caffeine.cache.Ticker;
 
 import org.eclipse.microprofile.config.Config;
 import org.eclipse.microprofile.config.ConfigProvider;
 import org.jboss.logging.Logger;
 
+import br.com.gruponeural.core.gateway.route.GatewayRouteRegistry;
+import br.com.gruponeural.core.gateway.route.RegisteredRoute;
 import io.vertx.core.http.HttpServerRequest;
 import jakarta.annotation.Priority;
+import jakarta.inject.Inject;
 import jakarta.ws.rs.Priorities;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.ContainerRequestFilter;
@@ -37,13 +31,13 @@ import jakarta.ws.rs.ext.Provider;
  * Rate limit em memória por IP e por rota, só nas rotas de autenticação, escrita sensível e
  * leitura pública de ranking ({@link #REGRAS}). Nenhuma outra rota passa pelo contador.
  * <p>
- * Chave: renovar por IP e também por {@code idSessao} do corpo (UUID); entrar-provedor só por IP; entrar, recuperação de senha
- * e confirmação de e-mail por IP e também por conta (CPF/e-mail do corpo, em hash); cadastro, verificar-email,
- * cancelar-cadastro-pendente e ranking/listar só por IP; bairro/criar 20/min por IP aqui
- * (o limite por usuário autenticado fica em {@link RateLimitBairroUsuarioFilter}, após o JWT).
+ * Aqui, antes da assinatura, só o IP conta, sempre pela rota casada. Conta e {@code idSessao} contam em
+ * {@link RateLimitContaFilter}, depois da assinatura; o limite por usuário de bairro e favorito, depois do JWT
+ * ({@link RateLimitBairroUsuarioFilter}, {@link RateLimitFavoritoUsuarioFilter}).
  * <p>
  * Properties: {@code gateway.rate-limit.<regra>.limite} (tentativas por janela e por rota),
- * {@code gateway.rate-limit.<regra>.limite-conta} (entrar e recuperação),
+ * {@code gateway.rate-limit.<grupo>.limite-conta} (por conta+IP) e {@code .limite-conta-total}
+ * (teto por conta, todos os IPs somados) de cada {@link #GRUPOS_CONTA},
  * {@code gateway.rate-limit.janela-segundos} (default 60, também é o {@code expireAfterWrite}),
  * {@code gateway.rate-limit.max-entradas} (default 10000, {@code maximumSize}) e
  * {@code gateway.proxies-confiaveis} (IPs/CIDRs ou {@code nenhum}; default: nenhum proxy confiável,
@@ -60,8 +54,11 @@ public class RateLimitFilter implements ContainerRequestFilter {
 
   enum TipoChave { IP, SESSAO, IP_E_CONTA }
 
-  record Regra(String nome, Set<String> paths, int limitePadrao, TipoChave tipo, String campoConta,
-      int limiteContaPadrao) {
+  record Regra(String nome, Set<String> paths, int limitePadrao, TipoChave tipo, String campoConta) {
+    Regra(String nome, Set<String> paths, int limitePadrao, TipoChave tipo) {
+      this(nome, paths, limitePadrao, tipo, null);
+    }
+
     String propriedade() {
       return "gateway.rate-limit." + nome + ".limite";
     }
@@ -69,43 +66,68 @@ public class RateLimitFilter implements ContainerRequestFilter {
     String propriedadeIp() {
       return "gateway.rate-limit." + nome + ".limite-ip";
     }
+  }
 
-    String propriedadeConta() {
+  /**
+   * Limites por conta das rotas {@link TipoChave#IP_E_CONTA}. {@code somado}: as rotas do grupo dividem o mesmo
+   * contador; senão, cada rota tem o seu.
+   */
+  record GrupoConta(String nome, Set<String> paths, boolean somado, int limitePadrao, int limiteTotalPadrao) {
+    String propriedade() {
       return "gateway.rate-limit." + nome + ".limite-conta";
+    }
+
+    String propriedadeTotal() {
+      return "gateway.rate-limit." + nome + ".limite-conta-total";
+    }
+
+    String chave(String path) {
+      return somado ? nome : path;
     }
   }
 
+  static final List<GrupoConta> GRUPOS_CONTA = List.of(
+      new GrupoConta("sessao-entrar", Set.of("sessao/entrar"), false, 5, 30),
+      new GrupoConta("codigo-emitir",
+          Set.of("pessoa/recuperar-senha", "pessoa/reenviar-token-senha", "pessoa/reenviar-token"), true, 3, 6),
+      new GrupoConta("codigo-validar", Set.of("pessoa/confirmar-email", "pessoa/redefinir-senha"), false, 3, 30));
+
+  static Optional<GrupoConta> grupoConta(String path) {
+    return GRUPOS_CONTA.stream().filter(g -> g.paths().contains(path)).findFirst();
+  }
+
   static final List<Regra> REGRAS = List.of(
-      new Regra("sessao-entrar", Set.of("sessao/entrar"), 20, TipoChave.IP_E_CONTA, "cpf", 5),
-      new Regra("sessao-entrar-provedor", Set.of("sessao/entrar-provedor"), 20, TipoChave.IP, null, 0),
-      new Regra("sessao-renovar", Set.of("sessao/renovar"), 30, TipoChave.SESSAO, null, 0),
-      new Regra("cadastro", Set.of("pessoa/cadastrar", "pessoa/cadastrar-provedor"), 10, TipoChave.IP, null, 0),
-      new Regra("verificar-email", Set.of("pessoa/verificar-email"), 5, TipoChave.IP, null, 0),
+      new Regra("sessao-entrar", Set.of("sessao/entrar"), 20, TipoChave.IP_E_CONTA),
+      new Regra("sessao-entrar-provedor", Set.of("sessao/entrar-provedor"), 20, TipoChave.IP),
+      new Regra("sessao-renovar", Set.of("sessao/renovar"), 30, TipoChave.SESSAO),
+      new Regra("cadastro", Set.of("pessoa/cadastrar", "pessoa/cadastrar-provedor"), 10, TipoChave.IP),
+      new Regra("verificar-email", Set.of("pessoa/verificar-email"), 5, TipoChave.IP),
       new Regra("confirmacao-email", Set.of("pessoa/reenviar-token", "pessoa/confirmar-email"), 3,
-          TipoChave.IP_E_CONTA, "email", 3),
-      new Regra("cancelar-cadastro-pendente", Set.of("pessoa/cancelar-cadastro-pendente"), 5, TipoChave.IP, null, 0),
+          TipoChave.IP_E_CONTA, "email"),
+      new Regra("cancelar-cadastro-pendente", Set.of("pessoa/cancelar-cadastro-pendente"), 5, TipoChave.IP),
       new Regra("recuperacao-senha",
           Set.of("pessoa/recuperar-senha", "pessoa/reenviar-token-senha", "pessoa/redefinir-senha"), 5,
-          TipoChave.IP_E_CONTA, "email", 3),
+          TipoChave.IP_E_CONTA, "email"),
       // Leitura pública da home/paginação/busca (o app usa GET inicio/obter); 120/min por IP cobre vários
       // usuários atrás do mesmo NAT.
-      new Regra("ranking-listar", Set.of("produto/ranking/listar", "inicio/obter"), 120, TipoChave.IP, null, 0),
+      new Regra("ranking-listar", Set.of("produto/ranking/listar", "inicio/obter"), 120, TipoChave.IP),
       // Cadastro de bairro: 20/min por IP aqui; 5/min por usuário validado no filtro pós-auth.
-      new Regra("bairro-criar", Set.of("localizacao/bairro/criar"), 5, TipoChave.IP, null, 0),
+      new Regra("bairro-criar", Set.of("localizacao/bairro/criar"), 5, TipoChave.IP),
       // Favoritos: 120/min por IP aqui; por usuário validado em RateLimitFavoritoUsuarioFilter.
       new Regra("favorito-ip", Set.of("empresa/favorito/obter", "empresa/favorito/salvar", "empresa/favorito/listar"),
-          120, TipoChave.IP, null, 0),
+          120, TipoChave.IP),
       // Consulta de empresa por CNPJ da integração (rota pública, só com assinatura): por IP, para frear
       // enumeração de CNPJ. 600/min folga o worker de integração (uma consulta por item pendente) e é
       // ajustável por gateway.rate-limit.empresa-integracao-cnpj.limite.
       // Lista pública do banner (faixa de desconto, GET): por IP, mesmo valor da busca (ranking-listar).
-      new Regra("faixa-desconto-listar", Set.of("faixa-desconto/produto/listar"), 120, TipoChave.IP, null, 0),
-      new Regra("empresa-integracao-cnpj", Set.of("empresa/integracao/obter-por-cnpj"), 600, TipoChave.IP, null,
-          0));
+      new Regra("faixa-desconto-listar", Set.of("faixa-desconto/produto/listar"), 120, TipoChave.IP),
+      // Lista pública da vitrine (TOP/PREMIUM, GET): por IP, mesmo valor da busca (ranking-listar).
+      new Regra("vitrine-listar", Set.of("vitrine/produto/listar"), 120, TipoChave.IP),
+      new Regra("empresa-integracao-cnpj", Set.of("empresa/integracao/obter-por-cnpj"), 600, TipoChave.IP));
 
   /** Rotas limitadas só em GET (as demais valem só para POST). */
   static final Set<String> ROTAS_GET = Set.of("inicio/obter", "empresa/integracao/obter-por-cnpj",
-      "faixa-desconto/produto/listar");
+      "faixa-desconto/produto/listar", "vitrine/produto/listar");
 
   /** Limite por IP do renovar, além do limite por idSessao. */
   static final int LIMITE_IP_RENOVAR_PADRAO = 30;
@@ -144,50 +166,39 @@ public class RateLimitFilter implements ContainerRequestFilter {
     return configurado.map(String::trim).filter(v -> !v.isEmpty()).orElse(CABECALHO_PADRAO);
   }
 
-  private static final ObjectMapper JSON = new ObjectMapper();
-  private static final int MAX_CORPO_LIDO = 16 * 1024;
+  /** Relógio do contador; só os testes trocam. */
+  Ticker relogio = Ticker.systemTicker();
+
+  @Inject
+  GatewayRouteRegistry routeRegistry;
 
   @Context
   HttpServerRequest httpServerRequest;
 
   private volatile Estado estado;
 
-  private record Estado(RateLimitContador contador, ProxiesConfiaveis proxies, Map<String, Integer> limites, Map<String, Integer> limitesConta,
+  record Estado(RateLimitContador contador, ProxiesConfiaveis proxies, Map<String, Integer> limites, Map<String, Integer> limitesConta,
       long janelaSegundos, String cabecalho, int limiteIpRenovar, int limiteIpBairroCriar) {
   }
 
   @Override
   public void filter(ContainerRequestContext requestContext) throws IOException {
-    String path = normalizar(requestContext.getUriInfo().getPath());
-    Optional<Regra> regra = regraPara(requestContext.getMethod(), path);
+    // A mesma função do filtro de assinatura decide a rota; sem rota não conta (o proxy responde 404).
+    RegisteredRoute rota = CorrelationIdFilter.matchRoute(routeRegistry, requestContext);
+    Optional<Regra> regra = regraDaRota(rota);
     if (regra.isEmpty()) {
       return;
     }
+    String path = caminho(rota);
     Estado e = estado();
-    String remoto = httpServerRequest != null && httpServerRequest.remoteAddress() != null
-        ? httpServerRequest.remoteAddress().hostAddress()
-        : null;
-    String clientKey = resolveClientKey(requestContext.getHeaderString(e.cabecalho()), remoto, e.proxies());
+    String clientKey = cliente(requestContext);
     Regra r = regra.get();
-    byte[] corpo = r.tipo() == TipoChave.IP ? null : lerCorpo(requestContext);
-
-    boolean permitido;
-    if (r.tipo() == TipoChave.SESSAO) {
-      permitido = e.contador().permitir(path + "|ip:" + clientKey, e.limiteIpRenovar());
-      Optional<String> sid = idSessao(corpo);
-      if (permitido && sid.isPresent()) {
-        permitido = e.contador().permitir(path + "|sid:" + sid.get(), e.limites().get(r.nome()));
-      }
-    } else {
-      int limiteIp = "bairro-criar".equals(r.nome()) ? e.limiteIpBairroCriar() : e.limites().get(r.nome());
-      permitido = e.contador().permitir(path + "|ip:" + clientKey, limiteIp);
-      if (permitido && r.tipo() == TipoChave.IP_E_CONTA) {
-        Optional<String> conta = chaveConta(r, corpo);
-        if (conta.isPresent()) {
-          permitido = e.contador().permitir(path + "|" + conta.get(), e.limitesConta().get(r.nome()));
-        }
-      }
-    }
+    int limite = switch (r.nome()) {
+      case "sessao-renovar" -> e.limiteIpRenovar();
+      case "bairro-criar" -> e.limiteIpBairroCriar();
+      default -> e.limites().get(r.nome());
+    };
+    boolean permitido = e.contador().permitir(path + "|ip:" + clientKey, limite);
     if (!permitido) {
       // Nunca loga IP, conta ou sessão em claro.
       LOG.warnf("Rate limit %s excedido em %s (cliente %s)", r.nome(), path, RateLimitContador.hashParaLog(clientKey));
@@ -196,66 +207,22 @@ public class RateLimitFilter implements ContainerRequestFilter {
     }
   }
 
-  private static byte[] lerCorpo(ContainerRequestContext ctx) throws IOException {
-    if (!ctx.hasEntity()) {
-      return null;
-    }
-    // Lê no máximo MAX_CORPO_LIDO + 1 bytes. Acima do teto não extrai conta, mas o proxy recebe o corpo inteiro.
-    InputStream in = ctx.getEntityStream();
-    byte[] corpo = lerPrefixo(in);
-    ctx.setEntityStream(reenviar(corpo, in));
-    return corpo;
+  /** Chave do cliente (IP) da chamada. */
+  String cliente(ContainerRequestContext requestContext) {
+    Estado e = estado();
+    String remoto = httpServerRequest != null && httpServerRequest.remoteAddress() != null
+        ? httpServerRequest.remoteAddress().hostAddress()
+        : null;
+    return resolveClientKey(requestContext.getHeaderString(e.cabecalho()), remoto, e.proxies());
   }
 
-  static byte[] lerPrefixo(InputStream in) throws IOException {
-    return in.readNBytes(MAX_CORPO_LIDO + 1);
+  /** Serviço e origem da rota casada: regra e contador nunca usam o caminho recebido. */
+  static String caminho(RegisteredRoute rota) {
+    return rota.servico() + "/" + rota.path().getOrigem();
   }
 
-  static InputStream reenviar(byte[] prefixo, InputStream resto) {
-    InputStream inicio = new ByteArrayInputStream(prefixo);
-    return prefixo.length <= MAX_CORPO_LIDO ? inicio : new java.io.SequenceInputStream(inicio, resto);
-  }
-
-  private static Optional<JsonNode> json(byte[] corpo) {
-    if (corpo == null || corpo.length == 0 || corpo.length > MAX_CORPO_LIDO) {
-      return Optional.empty();
-    }
-    try {
-      JsonNode n = JSON.readTree(corpo);
-      return n != null && n.isObject() ? Optional.of(n) : Optional.empty();
-    } catch (IOException ex) {
-      return Optional.empty();
-    }
-  }
-
-  /** {@code idSessao} do corpo do renovar, validado como UUID. */
-  static Optional<String> idSessao(byte[] corpo) {
-    return json(corpo).map(n -> n.path("idSessao").asText(null)).flatMap(v -> {
-      try {
-        return Optional.of(UUID.fromString(v.trim()).toString());
-      } catch (RuntimeException ex) {
-        return Optional.empty();
-      }
-    });
-  }
-
-  /** Chave da conta (CPF só dígitos ou e-mail minúsculo), sempre em hash SHA-256. */
-  static Optional<String> chaveConta(Regra regra, byte[] corpo) {
-    if (regra.tipo() != TipoChave.IP_E_CONTA || regra.campoConta() == null) {
-      return Optional.empty();
-    }
-    return json(corpo).map(n -> n.path(regra.campoConta()).asText(null)).map(v -> {
-      String t = v.trim();
-      return "cpf".equals(regra.campoConta()) ? t.replaceAll("\\D", "") : t.toLowerCase(Locale.ROOT);
-    }).filter(v -> !v.isEmpty()).map(v -> "conta:" + sha256(regra.campoConta() + ":" + v));
-  }
-
-  private static String sha256(String v) {
-    try {
-      return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(v.getBytes(StandardCharsets.UTF_8)));
-    } catch (NoSuchAlgorithmException ex) {
-      throw new IllegalStateException(ex);
-    }
+  static Optional<Regra> regraDaRota(RegisteredRoute rota) {
+    return rota == null ? Optional.empty() : regraPara(rota.path().getMetodo(), caminho(rota));
   }
 
   static Optional<Regra> regraPara(String metodo, String path) {
@@ -289,24 +256,27 @@ public class RateLimitFilter implements ContainerRequestFilter {
   }
 
   static Response resposta429(String correlationId, long retryAfterSegundos) {
-    // Formato de erro padrão. O correlationId segue no header da resposta pelo CorrelationIdFilter.
+    return resposta(429, "Muitas tentativas",
+        "Você fez muitas tentativas. Aguarde alguns minutos e tente novamente.", "RATE_LIMIT")
+        .header("Retry-After", String.valueOf(retryAfterSegundos))
+        .build();
+  }
+
+  /** Formato de erro padrão. O correlationId segue no header da resposta pelo CorrelationIdFilter. */
+  static Response.ResponseBuilder resposta(int status, String titulo, String detalhe, String codigo) {
     Map<String, Object> mensagem = new LinkedHashMap<>();
     mensagem.put("tipo", "AVISO");
-    mensagem.put("titulo", "Muitas tentativas");
-    mensagem.put("detalhe", "Você fez muitas tentativas. Aguarde alguns minutos e tente novamente.");
+    mensagem.put("titulo", titulo);
+    mensagem.put("detalhe", detalhe);
     Map<String, Object> body = new LinkedHashMap<>();
     body.put("tipo", "MENSAGEM");
     body.put("mensagem", mensagem);
     body.put("listaViolacao", List.of());
-    body.put("codigo", "RATE_LIMIT");
-    return Response.status(429)
-        .type(MediaType.APPLICATION_JSON_TYPE)
-        .header("Retry-After", String.valueOf(retryAfterSegundos))
-        .entity(body)
-        .build();
+    body.put("codigo", codigo);
+    return Response.status(status).type(MediaType.APPLICATION_JSON_TYPE).entity(body);
   }
 
-  private Estado estado() {
+  Estado estado() {
     Estado e = estado;
     if (e == null) {
       synchronized (this) {
@@ -326,13 +296,11 @@ public class RateLimitFilter implements ContainerRequestFilter {
           int limiteIpBairroCriar = config.getOptionalValue("gateway.rate-limit.bairro-criar.limite-ip", Integer.class)
               .orElse(LIMITE_IP_BAIRRO_CRIAR_PADRAO);
           Map<String, Integer> limitesConta = new LinkedHashMap<>();
-          for (Regra r : REGRAS) {
-            if (r.tipo() == TipoChave.IP_E_CONTA) {
-              limitesConta.put(r.nome(),
-                  config.getOptionalValue(r.propriedadeConta(), Integer.class).orElse(r.limiteContaPadrao()));
-            }
+          for (GrupoConta g : GRUPOS_CONTA) {
+            limitesConta.put(g.nome(),
+                config.getOptionalValue(g.propriedade(), Integer.class).orElse(g.limitePadrao()));
           }
-          e = new Estado(new RateLimitContador(max, Duration.ofSeconds(janela)), proxies, Map.copyOf(limites),
+          e = new Estado(new RateLimitContador(max, Duration.ofSeconds(janela), relogio), proxies, Map.copyOf(limites),
               Map.copyOf(limitesConta), janela, cabecalho, limiteIpRenovar, limiteIpBairroCriar);
           estado = e;
         }

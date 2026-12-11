@@ -38,15 +38,37 @@ public final class RateLimitContador {
 
   /** Conta uma tentativa e devolve {@code false} se passou do limite na janela atual. */
   public boolean permitir(String chave, int limite) {
+    return tentar(chave, limite) != null;
+  }
+
+  /**
+   * Conta uma tentativa como {@link #permitir}; devolve a janela em que contou, ou {@code null} se passou do
+   * limite. A janela devolvida serve para {@link #desfazer}.
+   */
+  Janela tentar(String chave, int limite) {
     long agora = ticker.read();
-    Janela j = janelas.asMap().compute(chave, (k, atual) -> {
+    // Decide dentro do compute, que é atômico por chave: passam exatamente {@code limite} chamadas simultâneas.
+    Janela[] contada = new Janela[1];
+    janelas.asMap().compute(chave, (k, atual) -> {
       if (atual == null || agora - atual.inicioNanos >= janelaNanos) {
-        return new Janela(agora);
+        Janela nova = new Janela(agora);
+        contada[0] = limite >= 1 ? nova : null;
+        return nova;
       }
-      atual.contagem.incrementAndGet();
+      contada[0] = atual.contagem.incrementAndGet() <= limite ? atual : null;
       return atual;
     });
-    return j.contagem.get() <= limite;
+    return contada[0];
+  }
+
+  /** Desconta a tentativa contada em {@code janela}; nada faz se a chave já está em outra janela. */
+  void desfazer(String chave, Janela janela) {
+    janelas.asMap().computeIfPresent(chave, (k, atual) -> {
+      if (atual == janela) {
+        atual.contagem.decrementAndGet();
+      }
+      return atual;
+    });
   }
 
   void limpar() {
@@ -67,7 +89,7 @@ public final class RateLimitContador {
     }
   }
 
-  private static final class Janela {
+  static final class Janela {
     final long inicioNanos;
     final AtomicInteger contagem = new AtomicInteger(1);
 
