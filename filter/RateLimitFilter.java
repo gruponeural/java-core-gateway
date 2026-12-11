@@ -121,11 +121,13 @@ public class RateLimitFilter implements ContainerRequestFilter {
       // ajustável por gateway.rate-limit.empresa-integracao-cnpj.limite.
       // Lista pública do banner (faixa de desconto, GET): por IP, mesmo valor da busca (ranking-listar).
       new Regra("faixa-desconto-listar", Set.of("faixa-desconto/produto/listar"), 120, TipoChave.IP),
+      // Lista pública da vitrine (TOP/PREMIUM, GET): por IP, mesmo valor da busca (ranking-listar).
+      new Regra("vitrine-listar", Set.of("vitrine/produto/listar"), 120, TipoChave.IP),
       new Regra("empresa-integracao-cnpj", Set.of("empresa/integracao/obter-por-cnpj"), 600, TipoChave.IP));
 
   /** Rotas limitadas só em GET (as demais valem só para POST). */
   static final Set<String> ROTAS_GET = Set.of("inicio/obter", "empresa/integracao/obter-por-cnpj",
-      "faixa-desconto/produto/listar");
+      "faixa-desconto/produto/listar", "vitrine/produto/listar");
 
   /** Limite por IP do renovar, além do limite por idSessao. */
   static final int LIMITE_IP_RENOVAR_PADRAO = 30;
