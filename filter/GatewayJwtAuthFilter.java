@@ -40,12 +40,20 @@ public class GatewayJwtAuthFilter implements ContainerRequestFilter {
     if (route != null && route.path().getDestino() != null && route.path().getDestino().endsWith("sessao/sair")) {
       jwtValidatorService.invalidarSessaoEmCache(requestContext.getHeaderString("Authorization"));
     }
-    if (route == null || !Boolean.TRUE.equals(route.path().getRequerAutenticacao())) {
+    boolean requerAutenticacao = route != null && Boolean.TRUE.equals(route.path().getRequerAutenticacao());
+    boolean autenticacaoOpcional = route != null && route.path().isAutenticacaoOpcional();
+    if (route == null || (!requerAutenticacao && !autenticacaoOpcional)) {
+      return;
+    }
+    // Autenticação opcional: sem token a rota segue anônima (a identidade do cliente já foi removida acima);
+    // com token presente, vale o mesmo fluxo da rota autenticada — válido injeta, inválido recebe 401.
+    String authorization = requestContext.getHeaderString("Authorization");
+    if (!requerAutenticacao && (authorization == null || authorization.isBlank())) {
       return;
     }
 
     LOG.info("🔐 [AUTH] Validando token JWT...");
-    String identityId = jwtValidatorService.validar(requestContext.getHeaderString("Authorization"));
+    String identityId = jwtValidatorService.validar(authorization);
     requestContext.setProperty(UPN_VALIDADO_PROPERTY, identityId);
     requestContext.getHeaders().putSingle(jwtValidatorService.getIdentityHeader(), identityId);
     requestContext.getHeaders().remove("Authorization");

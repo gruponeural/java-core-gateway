@@ -15,6 +15,11 @@ public class RoutePath {
     private final boolean preserveBinaryBody;
     /** Cliente único aceito (ex.: {@code monitoramento}); {@code null} = {@code site} e {@code mobile}. */
     private final String clienteExclusivo;
+    /**
+     * Rota pública com autenticação opcional: sem token segue anônima; com token válido, o gateway valida e
+     * injeta a identidade (nunca 401 por falta de token; token inválido presente segue o fluxo autenticado).
+     */
+    private final boolean autenticacaoOpcional;
 
     public RoutePath(String origem, String destino, String metodo, Boolean requerAutenticacao) {
         this(origem, destino, metodo, requerAutenticacao, false);
@@ -32,7 +37,7 @@ public class RoutePath {
         boolean matchOnUriPrefix,
         boolean preserveBinaryBody
     ) {
-        this(origem, destino, metodo, requerAutenticacao, matchOnUriPrefix, preserveBinaryBody, null);
+        this(origem, destino, metodo, requerAutenticacao, matchOnUriPrefix, preserveBinaryBody, null, false);
     }
 
     private RoutePath(
@@ -42,7 +47,8 @@ public class RoutePath {
         Boolean requerAutenticacao,
         boolean matchOnUriPrefix,
         boolean preserveBinaryBody,
-        String clienteExclusivo
+        String clienteExclusivo,
+        boolean autenticacaoOpcional
     ) {
         this.origem = origem;
         this.destino = destino;
@@ -51,12 +57,19 @@ public class RoutePath {
         this.matchOnUriPrefix = matchOnUriPrefix;
         this.preserveBinaryBody = preserveBinaryBody;
         this.clienteExclusivo = clienteExclusivo;
+        this.autenticacaoOpcional = autenticacaoOpcional;
     }
 
     /** Mesma rota aceitando só o cliente informado no {@code X-GN-Client} (ex.: {@code monitoramento}). */
     public RoutePath somenteCliente(String cliente) {
         return new RoutePath(origem, destino, metodo, requerAutenticacao, matchOnUriPrefix, preserveBinaryBody,
-            cliente == null ? null : cliente.trim().toLowerCase());
+            cliente == null ? null : cliente.trim().toLowerCase(), autenticacaoOpcional);
+    }
+
+    /** Mesma rota com autenticação opcional (pública, mas injeta a identidade quando vem token válido). */
+    public RoutePath autenticacaoOpcional() {
+        return new RoutePath(origem, destino, metodo, requerAutenticacao, matchOnUriPrefix, preserveBinaryBody,
+            clienteExclusivo, true);
     }
 
 }
